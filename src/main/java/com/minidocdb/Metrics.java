@@ -32,6 +32,6 @@ public class Metrics {
 
     @Override
     public String toString() {
-        return "lignes=" + linesRead() + ", octets=" + bytesRead() + ", docsParsés=" + docsParsed();
+        return "lines=" + linesRead() + ", bytes=" + bytesRead() + ", docsParsed=" + docsParsed();
     }
 }

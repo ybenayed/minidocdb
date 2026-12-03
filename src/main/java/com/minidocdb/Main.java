@@ -21,13 +21,13 @@ import java.util.Map;
 public class Main {
 
     private static final String USAGE = """
-            Usage : minidocdb [--file <chemin.jsonl>] <commande>
-              create '<json>'        ajoute un document (_id généré si absent)
-              read <id>              affiche la dernière version du document
-              update <id> '<json>'   remplace le document
-              delete <id>            supprime le document
-              compact                réécrit le fichier sans versions mortes
-            Fichier par défaut : data/posts.jsonl""";
+            Usage: minidocdb [--file <path.jsonl>] <command>
+              create '<json>'        add a document (_id generated if missing)
+              read <id>              print the latest version of the document
+              update <id> '<json>'   replace the document
+              delete <id>            delete the document
+              compact                rewrite the file without dead versions
+            Default file: data/posts.jsonl""";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final TypeReference<Map<String, Object>> DOC_TYPE = new TypeReference<>() {};
@@ -36,7 +36,7 @@ public class Main {
         try {
             System.exit(run(args));
         } catch (Exception e) {
-            System.err.println("Erreur : " + e.getMessage());
+            System.err.println("Error: " + e.getMessage());
             System.exit(1);
         }
     }
@@ -61,16 +61,16 @@ public class Main {
             case "read/2" -> {
                 Map<String, Object> doc = store.read(args[1]);
                 if (doc == null) {
-                    System.err.println("Introuvable : " + args[1]);
+                    System.err.println("Not found: " + args[1]);
                     yield 1;
                 }
                 System.out.println(MAPPER.writeValueAsString(doc));
                 yield 0;
             }
-            case "update/3" -> report(store.update(args[1], parse(args[2])), "mis à jour", args[1]);
-            case "delete/2" -> report(store.delete(args[1]), "supprimé", args[1]);
+            case "update/3" -> report(store.update(args[1], parse(args[2])), "updated", args[1]);
+            case "delete/2" -> report(store.delete(args[1]), "deleted", args[1]);
             case "compact/1" -> {
-                System.out.println(store.compact() + " ligne(s) supprimée(s)");
+                System.out.println(store.compact() + " line(s) removed");
                 yield 0;
             }
             default -> {
@@ -91,7 +91,7 @@ public class Main {
             System.out.println(id + " " + action);
             return 0;
         }
-        System.err.println("Introuvable : " + id);
+        System.err.println("Not found: " + id);
         return 1;
     }
 }

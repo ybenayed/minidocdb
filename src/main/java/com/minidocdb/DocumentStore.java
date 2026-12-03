@@ -66,7 +66,7 @@ public class DocumentStore {
             copy.put("_id", id);
 
             if (scanLatest(id) != null) {
-                throw new IllegalStateException("_id déjà existant : " + id);
+                throw new IllegalStateException("_id already exists: " + id);
             }
             append(copy);
             return copy;
