@@ -35,7 +35,9 @@ minidocdb/
 ├── k8s/                     Kubernetes manifests (step 6)
 └── src/
     ├── main/java/com/minidocdb/
-    │   └── DocumentStore.java
+    │   ├── Main.java            CLI
+    │   ├── DocumentStore.java   CRUD engine (JSON Lines file)
+    │   └── Metrics.java         lines / bytes read counters
     └── test/java/com/minidocdb/
         └── DocumentStoreTest.java
 ```
@@ -50,11 +52,24 @@ You'll need JDK 17+ and Maven.
 # build and run the tests
 mvn test
 
-# package the jar
+# package the self-contained jar (Jackson included) -> target/minidocdb.jar
 mvn package
 ```
 
-Instructions for running the CLI, the Docker image and the Kubernetes deployment will be added here as each step lands.
+### CLI
+
+One command per run. Result on stdout, read metrics on stderr. Default file: `data/posts.jsonl` (override with `--file`).
+
+```bash
+./minidocdb create '{"_id":"1","owner":"alice","score":10}'
+./minidocdb read 1
+./minidocdb update 1 '{"owner":"alice","score":15}'
+./minidocdb delete 1
+./minidocdb compact
+./minidocdb --file data/other.jsonl read 1   # another "table"
+```
+
+`./minidocdb` is a wrapper around `java -jar target/minidocdb.jar`. Exit codes: `0` ok, `1` not found / error, `2` bad usage.
 
 ## Presentation
 
