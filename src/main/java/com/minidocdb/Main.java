@@ -16,7 +16,7 @@ import java.util.Map;
  *   minidocdb delete 1
  *   minidocdb compact
  *
- * Le résultat va sur stdout, les métriques de lecture sur stderr.
+ * Le résultat va sur stdout, les métriques (lectures et temps) sur stderr.
  */
 public class Main {
 
@@ -53,6 +53,9 @@ public class Main {
         }
 
         DocumentStore store = new DocumentStore(file);
+
+        long start = System.nanoTime(); // début du chronomètre
+
         int code = switch (args[0] + "/" + args.length) {
             case "create/2" -> {
                 System.out.println(MAPPER.writeValueAsString(store.create(parse(args[1]))));
@@ -78,7 +81,9 @@ public class Main {
                 yield 2;
             }
         };
-        System.err.println("[metrics] " + store.metrics());
+
+        double ms = (System.nanoTime() - start) / 1_000_000.0; // nanosecondes -> millisecondes
+        System.err.println("[metrics] " + store.metrics() + ", time=" + ms + " ms");
         return code;
     }
 
