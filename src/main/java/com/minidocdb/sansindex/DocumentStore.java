@@ -1,4 +1,6 @@
-package com.minidocdb;
+package com.minidocdb.sansindex;
+
+import com.minidocdb.Metrics;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;

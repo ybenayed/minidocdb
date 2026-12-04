@@ -1,4 +1,4 @@
-package com.minidocdb;
+package com.minidocdb.sansindex;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -52,9 +52,9 @@ public class Main {
             return 2;
         }
 
+        long start = System.nanoTime();
         DocumentStore store = new DocumentStore(file);
 
-        long start = System.nanoTime(); // début du chronomètre
 
         int code = switch (args[0] + "/" + args.length) {
             case "create/2" -> {
