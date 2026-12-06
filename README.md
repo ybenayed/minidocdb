@@ -19,11 +19,11 @@ What we don't use: any existing database, even an embedded one (SQLite, RocksDB,
 
 The project is built in six steps. We'll tick them off as we go.
 
-- [ ] **1. CRUD on disk.** A program (CLI or Java API) that handles CREATE, READ, UPDATE and DELETE and writes documents to a file on disk, one JSON document per line. That file is our "table". We measure how much data a single lookup has to read, which gives us a baseline for the next steps.
-- [ ] **2. Indexes.** A function that builds an index on a given field and stores it in its own file, loosely modeled on what MongoDB does. Reads go through the index, writes keep it up to date. Same measurement as step 1, with and without the index.
-- [ ] **3. Partitioning.** The table is split across several files based on a partition key, so a query that filters on that key only reads the matching partition. Open questions we'll answer here: which field to use as the key, whether to split by value, by range or by hash, and what happens to queries that don't filter on the key. We measure data read with and without partitioning.
-- [ ] **4. Docker image.** Data has to survive a container restart, and instances need a way to talk to each other (most likely a REST API). Bonus: the image is built and the tests run in GitHub Actions.
-- [ ] **5. Replication (and sharding as a bonus).** Several instances run side by side. Every write on one instance is copied to the others, so losing an instance loses no data. Bonus: put the partitions from step 3 on different instances and route each request to the right one.
+- [x] **1. CRUD on disk.** A program (CLI or Java API) that handles CREATE, READ, UPDATE and DELETE and writes documents to a file on disk, one JSON document per line. That file is our "table". We measure how much data a single lookup has to read, which gives us a baseline for the next steps.
+- [x] **2. Indexes.** A function that builds an index on a given field and stores it in its own file, loosely modeled on what MongoDB does. Reads go through the index, writes keep it up to date. Same measurement as step 1, with and without the index.
+- [x] **3. Partitioning.** The table is split across several files based on a partition key, so a query that filters on that key only reads the matching partition. Open questions we'll answer here: which field to use as the key, whether to split by value, by range or by hash, and what happens to queries that don't filter on the key. We measure data read with and without partitioning.
+- [x] **4. Docker image.** Data has to survive a container restart, and instances need a way to talk to each other (most likely a REST API). Bonus: the image is built and the tests run in GitHub Actions.
+- [ ] **5. Replication (and sharding as a bonus).** Several instances run side by side. Every write on one instance is copied to the others, so losing an instance loses no data. Bonus: put the partitions from step 3 on different instances and route each request to the right one. *In progress: leader/follower replication works (see below); catching up a follower that was down is not done yet.*
 - [ ] **6. Kubernetes.** Manifests (in `k8s/`) that deploy the database across several nodes.
 
 ## Project layout
@@ -36,11 +36,21 @@ minidocdb/
 ├── k8s/                     Kubernetes manifests (step 6)
 └── src/
     ├── main/java/com/minidocdb/
-    │   ├── Main.java            CLI
-    │   ├── DocumentStore.java   CRUD engine (JSON Lines file)
-    │   └── Metrics.java         lines / bytes read counters
-    └── test/java/com/minidocdb/
-        └── DocumentStoreTest.java
+    │   ├── Metrics.java                 lines / bytes read counters
+    │   ├── sansindex/                   step 1: CRUD by full scan
+    │   │   ├── DocumentStore.java
+    │   │   └── Main.java                CLI (default jar entry point)
+    │   ├── index/                       step 2: indexes
+    │   │   ├── PrimaryIndex.java        _id -> offset/length in the table (HashMap)
+    │   │   ├── SecondaryIndex.java      field value -> _ids, sorted (TreeMap), range queries
+    │   │   ├── IndexedDocumentStore.java
+    │   │   └── Main.java                CLI
+    │   ├── partition/                   step 3: 4 files, partition = hash(_id) mod 4
+    │   │   ├── PartitionedStore.java
+    │   │   └── Main.java                CLI
+    │   └── server/
+    │       └── Server.java              steps 4-5: REST API + leader/follower replication
+    └── test/java/com/minidocdb/         one test class per step
 ```
 
 Data files (`data/`, `*.jsonl`, `*.idx`) are git-ignored, so nothing generated at runtime ends up in the repo.
@@ -59,18 +69,69 @@ mvn package
 
 ### CLI
 
-One command per run. Result on stdout, read metrics on stderr. Default file: `data/posts.jsonl` (override with `--file`).
+There is one CLI per step, all in the same jar. One command per run: the result goes to stdout, the read metrics (lines, bytes, time) to stderr, so the steps can be compared.
+
+**Step 1, full scan** (default entry point of the jar). Default file: `data/posts.jsonl`, override with `--file`.
 
 ```bash
-./minidocdb create '{"_id":"1","owner":"alice","score":10}'
-./minidocdb read 1
-./minidocdb update 1 '{"owner":"alice","score":15}'
-./minidocdb delete 1
-./minidocdb compact
-./minidocdb --file data/other.jsonl read 1   # another "table"
+java -jar target/minidocdb.jar create '{"_id":"1","owner":"alice","score":10}'
+java -jar target/minidocdb.jar read 1
+java -jar target/minidocdb.jar update 1 '{"owner":"alice","score":15}'
+java -jar target/minidocdb.jar delete 1
+java -jar target/minidocdb.jar compact
+java -jar target/minidocdb.jar --file data/other.jsonl read 1   # another "table"
 ```
 
-`./minidocdb` is a wrapper around `java -jar target/minidocdb.jar`. Exit codes: `0` ok, `1` not found / error, `2` bad usage.
+Exit codes: `0` ok, `1` not found / error, `2` bad usage.
+
+**Step 2, with indexes.** Same commands, plus secondary indexes:
+
+```bash
+IDX="java -cp target/minidocdb.jar com.minidocdb.index.Main"
+$IDX create '{"_id":"1","owner":"alice","score":10}'
+$IDX read 1                          # reads a single line through the _id index
+$IDX create-index score              # builds data/posts.jsonl.score.sidx
+$IDX find score 10                   # exact match
+$IDX find-range score 5 20           # 5 <= score <= 20, numbers compared as numbers
+```
+
+**Step 3, partitioned** (first argument: the data directory). Add `-Dnoindex=true` after `java` to read a partition by full scan instead of through its index.
+
+```bash
+PART="java -cp target/minidocdb.jar com.minidocdb.partition.Main"
+$PART data/parts import posts.jsonl  # one JSON document per line
+$PART data/parts read 1              # prints the partition, then the document
+$PART data/parts create-index score
+$PART data/parts find score 10       # asks all 4 partitions
+$PART data/parts find-range score 5 20
+```
+
+### REST API
+
+`Server` exposes the partitioned, indexed store over HTTP (default port `8080`, data in `data/server`):
+
+```bash
+java -cp target/minidocdb.jar com.minidocdb.server.Server
+```
+
+| Request | Effect |
+|---|---|
+| `GET /health` | status and role of the instance |
+| `POST /documents` | create (body: JSON document) → `201` |
+| `GET /documents/{id}` | read → `200` or `404` |
+| `PUT /documents/{id}` | replace (body: JSON document) → `200` or `404` |
+| `DELETE /documents/{id}` | delete → `200` or `404` |
+| `POST /indexes/{field}` | build a secondary index on `field` |
+| `GET /find?field=..&value=..` | documents where `field == value` |
+
+Invalid JSON → `400`, `_id` already taken → `409`.
+
+The Docker image runs this server, with its data in the `/data` volume:
+
+```bash
+docker build -t minidocdb .
+docker run -p 8080:8080 -v minidocdb-data:/data minidocdb
+```
 
 ### Replicated cluster (Docker Compose)
 
