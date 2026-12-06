@@ -145,12 +145,25 @@ public class IndexedDocumentStore {
     }
 
     public synchronized List<Map<String, Object>> find(String field, String value) throws IOException {
+        return readAll(indexOn(field).ids(value));
+    }
+
+    /** Documents dont min <= field <= max (comparaison numérique si les valeurs sont des nombres). */
+    public synchronized List<Map<String, Object>> findRange(String field, String min, String max) throws IOException {
+        return readAll(indexOn(field).idsBetween(min, max));
+    }
+
+    private SecondaryIndex indexOn(String field) {
         SecondaryIndex s = secondary.get(field);
         if (s == null) {
             throw new IllegalStateException("No index on field: " + field);
         }
+        return s;
+    }
+
+    private List<Map<String, Object>> readAll(List<String> ids) throws IOException {
         List<Map<String, Object>> result = new ArrayList<>();
-        for (String id : s.ids(value)) {
+        for (String id : ids) {
             result.add(read(id));
         }
         return result;

@@ -1,13 +1,19 @@
 package com.minidocdb.index;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
-import java.io.*;
+import java.io.BufferedInputStream;
+import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.Map;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 /** Index sur _id : _id -> position et longueur de sa dernière version. */
 public class PrimaryIndex {
@@ -17,7 +23,7 @@ public class PrimaryIndex {
     private final Path data;
     private final Path file;
     private final ObjectMapper mapper = new ObjectMapper();
-    private final Map<String, Entry> entries = new HashMap<>();
+    private final Map<String, Entry> entries = new HashMap<>(); // recherche exacte par _id, pas besoin de tri
     private long covered = 0; // octets de la table déjà indexés
 
     public PrimaryIndex(Path data) {

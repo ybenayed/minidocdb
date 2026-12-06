@@ -1,12 +1,22 @@
 package com.minidocdb.index;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
-import java.util.*;
 
 /** Index sur un champ : valeur -> liste des _id. Ligne du fichier : [id, valeur, taille de la table]. */
 public class SecondaryIndex {
@@ -16,8 +26,26 @@ public class SecondaryIndex {
     private final String field;
     private final ObjectMapper mapper = new ObjectMapper();
     private final Map<String, String> valueById = new HashMap<>();
-    private final Map<String, Set<String>> idsByValue = new HashMap<>();
+    private final TreeMap<String, Set<String>> idsByValue = new TreeMap<>(SecondaryIndex::compareValues);
     private long covered = 0;
+
+    /** Nombres comparés par valeur ("9" < "10", "10" == "10.0"), nombres avant texte, texte par ordre alphabétique. */
+    public static int compareValues(String a, String b) {
+        Double da = toNumber(a), db = toNumber(b);
+        if (da != null && db != null) return Double.compare(da, db);
+        if (da != null) return -1;
+        if (db != null) return 1;
+        return a.compareTo(b);
+    }
+
+    /** La valeur en nombre, ou null si ce n'est pas un nombre. */
+    private static Double toNumber(String s) {
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
 
     public SecondaryIndex(Path data, String field) {
         this.data = data;
@@ -27,6 +55,16 @@ public class SecondaryIndex {
 
     public List<String> ids(String value) {
         return new ArrayList<>(idsByValue.getOrDefault(value, Set.of()));
+    }
+
+    /** _id des documents dont min <= valeur <= max, dans l'ordre des valeurs. */
+    public List<String> idsBetween(String min, String max) {
+        List<String> result = new ArrayList<>();
+        if (compareValues(min, max) > 0) return result;
+        for (Set<String> ids : idsByValue.subMap(min, true, max, true).values()) {
+            result.addAll(ids);
+        }
+        return result;
     }
 
     public void load() throws IOException {

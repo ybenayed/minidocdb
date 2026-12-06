@@ -14,7 +14,7 @@ public class Main {
 
     public static void main(String[] args) throws Exception {
         if (args.length < 2) {
-            System.err.println("Usage: <dir> import|create|read|update|delete|compact|create-index|find ...");
+            System.err.println("Usage: <dir> import|create|read|update|delete|compact|create-index|find|find-range ...");
             System.exit(2);
         }
         long start = System.nanoTime();
@@ -39,6 +39,7 @@ public class Main {
             case "compact" -> System.out.println(store.compact() + " line(s) removed");
             case "create-index" -> store.createIndex(args[2]);
             case "find" -> store.find(args[2], args[3]).forEach(System.out::println);
+            case "find-range" -> store.findRange(args[2], args[3], args[4]).forEach(System.out::println);
             default -> System.err.println("Unknown command: " + args[1]);
         }
 

@@ -27,6 +27,9 @@ public class Main {
               update <id> '<json>'   replace the document
               delete <id>            delete the document
               compact                rewrite the file without dead versions
+              create-index <field>   build an index on <field>
+              find <field> <value>   documents where <field> == <value>
+              find-range <field> <min> <max>   documents where min <= <field> <= max
             Default file: data/posts.jsonl""";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -83,6 +86,12 @@ public class Main {
             }
             case "find/3" -> {
                 for (Map<String, Object> doc : store.find(args[1], args[2])) {
+                    System.out.println(MAPPER.writeValueAsString(doc));
+                }
+                yield 0;
+            }
+            case "find-range/4" -> {
+                for (Map<String, Object> doc : store.findRange(args[1], args[2], args[3])) {
                     System.out.println(MAPPER.writeValueAsString(doc));
                 }
                 yield 0;

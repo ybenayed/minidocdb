@@ -85,6 +85,13 @@ public class PartitionedStore {
         return result;
     }
 
+    /** Idem : intervalle cherché dans chaque partition (résultat non trié globalement). */
+    public List<Map<String, Object>> findRange(String field, String min, String max) throws IOException {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (int p = 0; p < COUNT; p++) result.addAll(store(p).findRange(field, min, max));
+        return result;
+    }
+
     public String metrics() {
         long lines = scanLines;
         long bytes = scanBytes;
