@@ -28,9 +28,9 @@ public class Server {
     private static final TypeReference<Map<String, Object>> DOC_TYPE = new TypeReference<>() {};
     private static PartitionedStore store;
 
-    private static String role;         // "leader" ou "follower"
-    private static List<String> peers;  // leader : adresses des suiveurs
-    private static String leader;       // suiveur : adresse du leader
+    private static String role;
+    private static List<String> peers;
+    private static String leader;
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build();
@@ -50,7 +50,6 @@ public class Server {
             throw new IllegalArgumentException("a follower needs LEADER (e.g. http://db-0:8080)");
         }
 
-        // Sans executor : les requêtes sont traitées une par une.
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         server.createContext("/", Server::handle);
         server.start();
@@ -58,12 +57,6 @@ public class Server {
         System.out.println("Role: " + role + (role.equals("leader") ? ", peers: " + peers : ", leader: " + leader));
     }
 
-    /**
-     * Réplication, étape 2 : le leader renvoie une écriture réussie à chaque suiveur.
-     * L'en-tête X-Replica marque une requête qui vient du leader : le suiveur l'applique
-     * sans la retransmettre. Pour l'instant un suiveur injoignable est juste signalé
-     * (que faire dans ce cas = étape 3).
-     */
     private static void replicate(HttpExchange ex, String method, String path, Object body) {
         if (!role.equals("leader") || ex.getRequestHeaders().containsKey("X-Replica")) {
             return;
@@ -90,7 +83,6 @@ public class Server {
         }
     }
 
-    /** "http://a:8080, http://b:8080" -> [http://a:8080, http://b:8080] (vide si rien). */
     private static List<String> parsePeers(String raw) {
         List<String> result = new ArrayList<>();
         for (String p : raw.split(",")) {
@@ -120,7 +112,6 @@ public class Server {
             send(ex, 200, Map.of("status", "ok", "role", role));
         } else if (method.equals("POST") && p.length == 1 && p[0].equals("documents")) {
             Map<String, Object> created = store.create(body(ex));
-            // On transmet le document AVEC son _id : sinon chaque suiveur générerait le sien.
             replicate(ex, "POST", "/documents", created);
             send(ex, 201, created);
         } else if (p.length == 2 && p[0].equals("documents")) {
