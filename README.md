@@ -32,6 +32,7 @@ The project is built in six steps. We'll tick them off as we go.
 minidocdb/
 ├── pom.xml                  Maven build (Java 17, Jackson, JUnit 5)
 ├── Dockerfile               container image (step 4)
+├── docker-compose.yml       3-instance replicated cluster (step 5)
 ├── k8s/                     Kubernetes manifests (step 6)
 └── src/
     ├── main/java/com/minidocdb/
@@ -70,6 +71,59 @@ One command per run. Result on stdout, read metrics on stderr. Default file: `da
 ```
 
 `./minidocdb` is a wrapper around `java -jar target/minidocdb.jar`. Exit codes: `0` ok, `1` not found / error, `2` bad usage.
+
+### Replicated cluster (Docker Compose)
+
+You'll need Docker. `docker-compose.yml` starts three instances of the REST server, each with its own volume:
+
+| Service | Role     | Port on your machine |
+|---------|----------|----------------------|
+| `db-0`  | leader: accepts writes and forwards them to the followers | 8080 |
+| `db-1`  | follower | 8081 |
+| `db-2`  | follower | 8082 |
+
+```bash
+# build the image and start the cluster in the background
+docker compose up -d --build
+
+# check each instance and its role
+curl localhost:8080/health
+curl localhost:8081/health
+
+# write on the leader...
+curl -X POST localhost:8080/documents -d '{"_id":"1","owner":"alice","score":10}'
+curl -X PUT  localhost:8080/documents/1 -d '{"owner":"alice","score":15}'
+curl -X DELETE localhost:8080/documents/1
+
+# ...read on any instance
+curl localhost:8081/documents/1
+curl localhost:8082/documents/1
+
+# simulate a failure, then bring the instance back
+docker compose stop db-1
+docker compose start db-1
+
+# logs (replication errors show up in the leader's logs)
+docker compose logs -f db-0
+
+# stop the cluster (data is kept in the volumes)
+docker compose down
+
+# stop the cluster and wipe all data
+docker compose down -v
+```
+
+A write on the leader returns `201`/`200` once at least one follower has confirmed it, so the document exists on at least two instances. If no follower answers, the leader returns `503 write not replicated`: the write is kept on the leader but is not guaranteed to be anywhere else.
+
+Configuration (already set in `docker-compose.yml`, environment variables of the server):
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `ROLE` | `leader` or `follower` | `leader` |
+| `PEERS` | leader only: comma-separated follower URLs | none |
+| `LEADER` | follower only: leader URL (required) | none |
+| `PORT` | HTTP port | `8080` |
+| `DATA_DIR` | data directory | `/data` in the image |
 
 ## Presentation
 
