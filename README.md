@@ -19,12 +19,12 @@ What we don't use: any existing database, even an embedded one (SQLite, RocksDB,
 
 The project is built in six steps. We'll tick them off as we go.
 
-- [ ] **1. CRUD on disk.** A program (CLI or Java API) that handles CREATE, READ, UPDATE and DELETE and writes documents to a file on disk, one JSON document per line. That file is our "table". We measure how much data a single lookup has to read, which gives us a baseline for the next steps.
-- [ ] **2. Indexes.** A function that builds an index on a given field and stores it in its own file, loosely modeled on what MongoDB does. Reads go through the index, writes keep it up to date. Same measurement as step 1, with and without the index.
-- [ ] **3. Partitioning.** The table is split across several files based on a partition key, so a query that filters on that key only reads the matching partition. Open questions we'll answer here: which field to use as the key, whether to split by value, by range or by hash, and what happens to queries that don't filter on the key. We measure data read with and without partitioning.
-- [ ] **4. Docker image.** Data has to survive a container restart, and instances need a way to talk to each other (most likely a REST API). Bonus: the image is built and the tests run in GitHub Actions.
-- [ ] **5. Replication (and sharding as a bonus).** Several instances run side by side. Every write on one instance is copied to the others, so losing an instance loses no data. Bonus: put the partitions from step 3 on different instances and route each request to the right one.
-- [ ] **6. Kubernetes.** Manifests (in `k8s/`) that deploy the database across several nodes.
+- [x] **1. CRUD on disk.** A program (CLI or Java API) that handles CREATE, READ, UPDATE and DELETE and writes documents to a file on disk, one JSON document per line. That file is our "table". We measure how much data a single lookup has to read, which gives us a baseline for the next steps.
+- [x] **2. Indexes.** A function that builds an index on a given field and stores it in its own file, loosely modeled on what MongoDB does. Reads go through the index, writes keep it up to date. Same measurement as step 1, with and without the index.
+- [x] **3. Partitioning.** The table is split across several files based on a partition key, so a query that filters on that key only reads the matching partition. Open questions we'll answer here: which field to use as the key, whether to split by value, by range or by hash, and what happens to queries that don't filter on the key. We measure data read with and without partitioning.
+- [x] **4. Docker image.** Data has to survive a container restart, and instances need a way to talk to each other (most likely a REST API). Bonus: the image is built and the tests run in GitHub Actions.
+- [ ] **5. Replication (and sharding as a bonus).** Several instances run side by side. Every write on one instance is copied to the others, so losing an instance loses no data. Bonus: put the partitions from step 3 on different instances and route each request to the right one. *Done: leader/follower replication, writes sent to a follower are forwarded to the leader, followers catch up at startup (see below). Sharding bonus not done.*
+- [x] **6. Kubernetes.** Manifests (in `k8s/`) that deploy the database across several nodes.
 
 ## Project layout
 
@@ -32,14 +32,28 @@ The project is built in six steps. We'll tick them off as we go.
 minidocdb/
 ├── pom.xml                  Maven build (Java 17, Jackson, JUnit 5)
 ├── Dockerfile               container image (step 4)
-├── k8s/                     Kubernetes manifests (step 6)
+├── docker-compose.yml       3-instance replicated cluster (step 5)
+├── k8s/
+│   ├── minidocdb.yaml       StatefulSet + Services (step 6)
+│   ├── run.sh               up / test / down
+│   └── kind-cluster.yaml    local 4-node cluster for testing
 └── src/
     ├── main/java/com/minidocdb/
-    │   ├── Main.java            CLI
-    │   ├── DocumentStore.java   CRUD engine (JSON Lines file)
-    │   └── Metrics.java         lines / bytes read counters
-    └── test/java/com/minidocdb/
-        └── DocumentStoreTest.java
+    │   ├── Metrics.java                 lines / bytes read counters
+    │   ├── sansindex/                   step 1: CRUD by full scan
+    │   │   ├── DocumentStore.java
+    │   │   └── Main.java                CLI (default jar entry point)
+    │   ├── index/                       step 2: indexes
+    │   │   ├── PrimaryIndex.java        _id -> offset/length in the table (HashMap)
+    │   │   ├── SecondaryIndex.java      field value -> _ids, sorted (TreeMap), range queries
+    │   │   ├── IndexedDocumentStore.java
+    │   │   └── Main.java                CLI
+    │   ├── partition/                   step 3: 4 files, partition = hash(_id) mod 4
+    │   │   ├── PartitionedStore.java
+    │   │   └── Main.java                CLI
+    │   └── server/
+    │       └── Server.java              steps 4-5: REST API + leader/follower replication
+    └── test/java/com/minidocdb/         one test class per step
 ```
 
 Data files (`data/`, `*.jsonl`, `*.idx`) are git-ignored, so nothing generated at runtime ends up in the repo.
@@ -58,18 +72,150 @@ mvn package
 
 ### CLI
 
-One command per run. Result on stdout, read metrics on stderr. Default file: `data/posts.jsonl` (override with `--file`).
+There is one CLI per step, all in the same jar. One command per run: the result goes to stdout, the read metrics (lines, bytes, time) to stderr, so the steps can be compared.
+
+**Step 1, full scan** (default entry point of the jar). Default file: `data/posts.jsonl`, override with `--file`.
 
 ```bash
-./minidocdb create '{"_id":"1","owner":"alice","score":10}'
-./minidocdb read 1
-./minidocdb update 1 '{"owner":"alice","score":15}'
-./minidocdb delete 1
-./minidocdb compact
-./minidocdb --file data/other.jsonl read 1   # another "table"
+java -jar target/minidocdb.jar create '{"_id":"1","owner":"alice","score":10}'
+java -jar target/minidocdb.jar read 1
+java -jar target/minidocdb.jar update 1 '{"owner":"alice","score":15}'
+java -jar target/minidocdb.jar delete 1
+java -jar target/minidocdb.jar compact
+java -jar target/minidocdb.jar --file data/other.jsonl read 1   # another "table"
 ```
 
-`./minidocdb` is a wrapper around `java -jar target/minidocdb.jar`. Exit codes: `0` ok, `1` not found / error, `2` bad usage.
+Exit codes: `0` ok, `1` not found / error, `2` bad usage.
+
+**Step 2, with indexes.** Same commands, plus secondary indexes:
+
+```bash
+IDX="java -cp target/minidocdb.jar com.minidocdb.index.Main"
+$IDX create '{"_id":"1","owner":"alice","score":10}'
+$IDX read 1                          # reads a single line through the _id index
+$IDX create-index score              # builds data/posts.jsonl.score.sidx
+$IDX find score 10                   # exact match
+$IDX find-range score 5 20           # 5 <= score <= 20, numbers compared as numbers
+```
+
+**Step 3, partitioned** (first argument: the data directory). Add `-Dnoindex=true` after `java` to read a partition by full scan instead of through its index.
+
+```bash
+PART="java -cp target/minidocdb.jar com.minidocdb.partition.Main"
+$PART data/parts import posts.jsonl  # one JSON document per line
+$PART data/parts read 1              # prints the partition, then the document
+$PART data/parts create-index score
+$PART data/parts find score 10       # asks all 4 partitions
+$PART data/parts find-range score 5 20
+```
+
+### REST API
+
+`Server` exposes the partitioned, indexed store over HTTP (default port `8080`, data in `data/server`):
+
+```bash
+java -cp target/minidocdb.jar com.minidocdb.server.Server
+```
+
+| Request | Effect |
+|---|---|
+| `GET /health` | status and role of the instance |
+| `POST /documents` | create (body: JSON document) → `201` |
+| `GET /documents/{id}` | read → `200` or `404` |
+| `PUT /documents/{id}` | replace (body: JSON document) → `200` or `404` |
+| `DELETE /documents/{id}` | delete → `200` or `404` |
+| `POST /indexes/{field}` | build a secondary index on `field` |
+| `GET /find?field=..&value=..` | documents where `field == value` |
+| `GET /replication/snapshot` | content of every partition file (used by followers at startup) |
+
+Invalid JSON → `400`, `_id` already taken → `409`.
+
+The Docker image runs this server, with its data in the `/data` volume:
+
+```bash
+docker build -t minidocdb .
+docker run -p 8080:8080 -v minidocdb-data:/data minidocdb
+```
+
+### Replicated cluster (Docker Compose)
+
+You'll need Docker. `docker-compose.yml` starts three instances of the REST server, each with its own volume:
+
+| Service | Role     | Port on your machine |
+|---------|----------|----------------------|
+| `db-0`  | leader: applies writes and forwards them to the followers | 8080 |
+| `db-1`  | follower: serves reads, forwards writes to the leader | 8081 |
+| `db-2`  | follower: same as db-1 | 8082 |
+
+```bash
+# build the image and start the cluster in the background
+docker compose up -d --build
+
+# check each instance and its role
+curl localhost:8080/health
+curl localhost:8081/health
+
+# write on the leader...
+curl -X POST localhost:8080/documents -d '{"_id":"1","owner":"alice","score":10}'
+curl -X PUT  localhost:8080/documents/1 -d '{"owner":"alice","score":15}'
+curl -X DELETE localhost:8080/documents/1
+
+# a write sent to a follower is forwarded to the leader (same result)
+curl -X POST localhost:8081/documents -d '{"_id":"3","owner":"carol"}'
+
+# ...read on any instance
+curl localhost:8081/documents/1
+curl localhost:8082/documents/1
+
+# simulate a failure, write while db-1 is down, bring it back: it catches up
+docker compose stop db-1
+curl -X POST localhost:8080/documents -d '{"_id":"2","owner":"bob"}'
+docker compose start db-1
+curl localhost:8081/documents/2
+
+# logs (replication errors show up in the leader's logs)
+docker compose logs -f db-0
+
+# stop the cluster (data is kept in the volumes)
+docker compose down
+
+# stop the cluster and wipe all data
+docker compose down -v
+```
+
+A write on the leader returns `201`/`200` once at least one follower has confirmed it, so the document exists on at least two instances. If no follower answers, the leader returns `503 write not replicated`: the write is kept on the leader but is not guaranteed to be anywhere else.
+
+A write (`POST`/`PUT`/`DELETE` on `/documents`) sent to a follower is forwarded to the leader, and the follower returns the leader's answer. If the leader is down, the follower returns `503 leader unreachable`: writes always go through the leader, so all instances apply them in the same order.
+
+When a follower starts, it first downloads a full copy of the leader's data (`GET /replication/snapshot`), replaces its own, and only then accepts requests. This is how an instance that was down catches up. If the leader can't be reached, the follower starts with its local data. Secondary indexes are not copied: rebuild them with `POST /indexes/{field}`.
+
+Configuration (already set in `docker-compose.yml`, environment variables of the server):
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `ROLE` | `leader` or `follower` | `leader` |
+| `PEERS` | leader only: comma-separated follower URLs | none |
+| `LEADER` | follower only: leader URL (required) | none |
+| `PORT` | HTTP port | `8080` |
+| `DATA_DIR` | data directory | `/data` in the image |
+
+### Kubernetes
+
+`k8s/minidocdb.yaml` deploys the same 3-instance cluster on Kubernetes:
+
+- a **StatefulSet** `minidocdb` with 3 pods, `minidocdb-0`, `-1`, `-2`. Each pod gets its own volume (`volumeClaimTemplates`), so data survives a pod restart. Pods are spread across nodes when possible (`podAntiAffinity`).
+- the role comes from the pod name: `minidocdb-0` is the leader, the others are followers. Each pod finds the others by DNS (`minidocdb-0.minidocdb`, ...), thanks to the headless Service `minidocdb`.
+- a Service `minidocdb-client` that load-balances clients over the 3 pods (writes sent to a follower are forwarded to the leader).
+
+Local run with [kind](https://kind.sigs.k8s.io/), on the current `kubectl` cluster (`kind create cluster --config k8s/kind-cluster.yaml` gives a 1 control plane + 3 workers cluster):
+
+```bash
+k8s/run.sh up     # build the image, load it into kind, deploy in namespace minidocdb
+k8s/run.sh test   # replication, write on a follower, pod killed and caught up, leader volume kept
+k8s/run.sh down   # delete everything (pods, services, volumes)
+```
+
+`test` prints each step and the documents it reads back: every read must return the document just written.
 
 ## Presentation
 
