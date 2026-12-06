@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: minidocdb
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: minidocdb
+  ports:
+    - port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minidocdb-client
+spec:
+  selector:
+    app: minidocdb
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minidocdb
+spec:
+  serviceName: minidocdb
+  replicas: 3
+  selector:
+    matchLabels:
+      app: minidocdb
+  template:
+    metadata:
+      labels:
+        app: minidocdb
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: minidocdb
+      containers:
+        - name: minidocdb
+          image: minidocdb:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              if [ "${HOSTNAME##*-}" = "0" ]; then
+                export ROLE=leader PEERS=http://minidocdb-1.minidocdb:8080,http://minidocdb-2.minidocdb:8080
+              else
+                export ROLE=follower LEADER=http://minidocdb-0.minidocdb:8080
+              fi
+              exec java -cp /app.jar com.minidocdb.server.Server
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

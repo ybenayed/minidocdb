@@ -23,8 +23,8 @@ The project is built in six steps. We'll tick them off as we go.
 - [x] **2. Indexes.** A function that builds an index on a given field and stores it in its own file, loosely modeled on what MongoDB does. Reads go through the index, writes keep it up to date. Same measurement as step 1, with and without the index.
 - [x] **3. Partitioning.** The table is split across several files based on a partition key, so a query that filters on that key only reads the matching partition. Open questions we'll answer here: which field to use as the key, whether to split by value, by range or by hash, and what happens to queries that don't filter on the key. We measure data read with and without partitioning.
 - [x] **4. Docker image.** Data has to survive a container restart, and instances need a way to talk to each other (most likely a REST API). Bonus: the image is built and the tests run in GitHub Actions.
-- [ ] **5. Replication (and sharding as a bonus).** Several instances run side by side. Every write on one instance is copied to the others, so losing an instance loses no data. Bonus: put the partitions from step 3 on different instances and route each request to the right one. *In progress: leader/follower replication works (see below); catching up a follower that was down is not done yet.*
-- [ ] **6. Kubernetes.** Manifests (in `k8s/`) that deploy the database across several nodes.
+- [ ] **5. Replication (and sharding as a bonus).** Several instances run side by side. Every write on one instance is copied to the others, so losing an instance loses no data. Bonus: put the partitions from step 3 on different instances and route each request to the right one. *Done: leader/follower replication, writes sent to a follower are forwarded to the leader, followers catch up at startup (see below). Sharding bonus not done.*
+- [x] **6. Kubernetes.** Manifests (in `k8s/`) that deploy the database across several nodes.
 
 ## Project layout
 
@@ -33,7 +33,10 @@ minidocdb/
 ├── pom.xml                  Maven build (Java 17, Jackson, JUnit 5)
 ├── Dockerfile               container image (step 4)
 ├── docker-compose.yml       3-instance replicated cluster (step 5)
-├── k8s/                     Kubernetes manifests (step 6)
+├── k8s/
+│   ├── minidocdb.yaml       StatefulSet + Services (step 6)
+│   ├── run.sh               up / test / down
+│   └── kind-cluster.yaml    local 4-node cluster for testing
 └── src/
     ├── main/java/com/minidocdb/
     │   ├── Metrics.java                 lines / bytes read counters
@@ -123,6 +126,7 @@ java -cp target/minidocdb.jar com.minidocdb.server.Server
 | `DELETE /documents/{id}` | delete → `200` or `404` |
 | `POST /indexes/{field}` | build a secondary index on `field` |
 | `GET /find?field=..&value=..` | documents where `field == value` |
+| `GET /replication/snapshot` | content of every partition file (used by followers at startup) |
 
 Invalid JSON → `400`, `_id` already taken → `409`.
 
@@ -139,9 +143,9 @@ You'll need Docker. `docker-compose.yml` starts three instances of the REST serv
 
 | Service | Role     | Port on your machine |
 |---------|----------|----------------------|
-| `db-0`  | leader: accepts writes and forwards them to the followers | 8080 |
-| `db-1`  | follower | 8081 |
-| `db-2`  | follower | 8082 |
+| `db-0`  | leader: applies writes and forwards them to the followers | 8080 |
+| `db-1`  | follower: serves reads, forwards writes to the leader | 8081 |
+| `db-2`  | follower: same as db-1 | 8082 |
 
 ```bash
 # build the image and start the cluster in the background
@@ -156,13 +160,18 @@ curl -X POST localhost:8080/documents -d '{"_id":"1","owner":"alice","score":10}
 curl -X PUT  localhost:8080/documents/1 -d '{"owner":"alice","score":15}'
 curl -X DELETE localhost:8080/documents/1
 
+# a write sent to a follower is forwarded to the leader (same result)
+curl -X POST localhost:8081/documents -d '{"_id":"3","owner":"carol"}'
+
 # ...read on any instance
 curl localhost:8081/documents/1
 curl localhost:8082/documents/1
 
-# simulate a failure, then bring the instance back
+# simulate a failure, write while db-1 is down, bring it back: it catches up
 docker compose stop db-1
+curl -X POST localhost:8080/documents -d '{"_id":"2","owner":"bob"}'
 docker compose start db-1
+curl localhost:8081/documents/2
 
 # logs (replication errors show up in the leader's logs)
 docker compose logs -f db-0
@@ -176,6 +185,10 @@ docker compose down -v
 
 A write on the leader returns `201`/`200` once at least one follower has confirmed it, so the document exists on at least two instances. If no follower answers, the leader returns `503 write not replicated`: the write is kept on the leader but is not guaranteed to be anywhere else.
 
+A write (`POST`/`PUT`/`DELETE` on `/documents`) sent to a follower is forwarded to the leader, and the follower returns the leader's answer. If the leader is down, the follower returns `503 leader unreachable`: writes always go through the leader, so all instances apply them in the same order.
+
+When a follower starts, it first downloads a full copy of the leader's data (`GET /replication/snapshot`), replaces its own, and only then accepts requests. This is how an instance that was down catches up. If the leader can't be reached, the follower starts with its local data. Secondary indexes are not copied: rebuild them with `POST /indexes/{field}`.
+
 Configuration (already set in `docker-compose.yml`, environment variables of the server):
 
 | Variable | Meaning | Default |
@@ -185,6 +198,24 @@ Configuration (already set in `docker-compose.yml`, environment variables of the
 | `LEADER` | follower only: leader URL (required) | none |
 | `PORT` | HTTP port | `8080` |
 | `DATA_DIR` | data directory | `/data` in the image |
+
+### Kubernetes
+
+`k8s/minidocdb.yaml` deploys the same 3-instance cluster on Kubernetes:
+
+- a **StatefulSet** `minidocdb` with 3 pods, `minidocdb-0`, `-1`, `-2`. Each pod gets its own volume (`volumeClaimTemplates`), so data survives a pod restart. Pods are spread across nodes when possible (`podAntiAffinity`).
+- the role comes from the pod name: `minidocdb-0` is the leader, the others are followers. Each pod finds the others by DNS (`minidocdb-0.minidocdb`, ...), thanks to the headless Service `minidocdb`.
+- a Service `minidocdb-client` that load-balances clients over the 3 pods (writes sent to a follower are forwarded to the leader).
+
+Local run with [kind](https://kind.sigs.k8s.io/), on the current `kubectl` cluster (`kind create cluster --config k8s/kind-cluster.yaml` gives a 1 control plane + 3 workers cluster):
+
+```bash
+k8s/run.sh up     # build the image, load it into kind, deploy in namespace minidocdb
+k8s/run.sh test   # replication, write on a follower, pod killed and caught up, leader volume kept
+k8s/run.sh down   # delete everything (pods, services, volumes)
+```
+
+`test` prints each step and the documents it reads back: every read must return the document just written.
 
 ## Presentation
 

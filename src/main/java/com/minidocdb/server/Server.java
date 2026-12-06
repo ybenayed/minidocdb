@@ -8,12 +8,14 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -27,6 +29,7 @@ public class Server {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final TypeReference<Map<String, Object>> DOC_TYPE = new TypeReference<>() {};
     private static PartitionedStore store;
+    private static Path dataDir;
 
     private static String role;
     private static List<String> peers;
@@ -37,8 +40,7 @@ public class Server {
 
     public static void main(String[] args) throws IOException {
         int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
-        Path dir = Path.of(System.getenv().getOrDefault("DATA_DIR", "data/server"));
-        store = new PartitionedStore(dir, true);
+        dataDir = Path.of(System.getenv().getOrDefault("DATA_DIR", "data/server"));
 
         role = System.getenv().getOrDefault("ROLE", "leader");
         peers = parsePeers(System.getenv().getOrDefault("PEERS", ""));
@@ -49,11 +51,14 @@ public class Server {
         if (role.equals("follower") && leader == null) {
             throw new IllegalArgumentException("a follower needs LEADER (e.g. http://db-0:8080)");
         }
+        if (role.equals("follower")) syncFromLeader();
+        store = new PartitionedStore(dataDir, true);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         server.createContext("/", Server::handle);
+        if (role.equals("follower")) server.setExecutor(Executors.newFixedThreadPool(8));
         server.start();
-        System.out.println("Listening on port " + port + ", data in " + dir);
+        System.out.println("Listening on port " + port + ", data in " + dataDir);
         System.out.println("Role: " + role + (role.equals("leader") ? ", peers: " + peers : ", leader: " + leader));
     }
 
@@ -87,6 +92,44 @@ public class Server {
         return acks >= 1;
     }
 
+    private static void syncFromLeader() {
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(leader + "/replication/snapshot"))
+                    .timeout(Duration.ofSeconds(10))
+                    .GET()
+                    .build();
+            HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                System.err.println("sync from leader: HTTP " + response.statusCode() + ", starting with local data");
+                return;
+            }
+            Map<String, String> files = MAPPER.readValue(response.body(), new TypeReference<Map<String, String>>() {});
+            Files.createDirectories(dataDir);
+            try (var old = Files.list(dataDir)) {
+                for (Path f : old.toList()) {
+                    String name = f.getFileName().toString();
+                    if (name.endsWith(".idx") || name.endsWith(".sidx")) Files.delete(f);
+                }
+            }
+            for (Map.Entry<String, String> e : files.entrySet()) {
+                if (!e.getKey().matches("part-\\d+\\.jsonl")) continue;
+                Files.writeString(dataDir.resolve(e.getKey()), e.getValue(), StandardCharsets.UTF_8);
+            }
+            System.out.println("synced " + files.size() + " partitions from " + leader);
+        } catch (IOException | InterruptedException e) {
+            System.err.println("sync from leader failed: " + e + ", starting with local data");
+        }
+    }
+
+    private static Map<String, String> snapshot() throws IOException {
+        Map<String, String> files = new HashMap<>();
+        for (int p = 0; p < PartitionedStore.COUNT; p++) {
+            Path f = dataDir.resolve("part-" + p + ".jsonl");
+            files.put(f.getFileName().toString(), Files.exists(f) ? Files.readString(f, StandardCharsets.UTF_8) : "");
+        }
+        return files;
+    }
+
     private static List<String> parsePeers(String raw) {
         List<String> result = new ArrayList<>();
         for (String p : raw.split(",")) {
@@ -112,8 +155,13 @@ public class Server {
         String method = ex.getRequestMethod();
         String[] p = ex.getRequestURI().getPath().substring(1).split("/");
 
-        if (method.equals("GET") && p[0].equals("health")) {
+        if (role.equals("follower") && !method.equals("GET") && p[0].equals("documents")
+                && !ex.getRequestHeaders().containsKey("X-Replica")) {
+            forwardToLeader(ex);
+        } else if (method.equals("GET") && p[0].equals("health")) {
             send(ex, 200, Map.of("status", "ok", "role", role));
+        } else if (method.equals("GET") && p.length == 2 && p[0].equals("replication") && p[1].equals("snapshot")) {
+            send(ex, 200, snapshot());
         } else if (method.equals("POST") && p.length == 1 && p[0].equals("documents")) {
             Map<String, Object> created = store.create(body(ex));
             if (replicate(ex, "POST", "/documents", created)) send(ex, 201, created);
@@ -152,6 +200,27 @@ public class Server {
             send(ex, 200, store.find(q.get("field"), q.get("value")));
         } else {
             notFound(ex);
+        }
+    }
+
+    private static void forwardToLeader(HttpExchange ex) throws IOException {
+        byte[] body = ex.getRequestBody().readAllBytes();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(leader + ex.getRequestURI()))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json")
+                .method(ex.getRequestMethod(), body.length == 0
+                        ? HttpRequest.BodyPublishers.noBody()
+                        : HttpRequest.BodyPublishers.ofByteArray(body))
+                .build();
+        try {
+            HttpResponse<byte[]> response = HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(response.statusCode(), response.body().length);
+            ex.getResponseBody().write(response.body());
+            ex.close();
+        } catch (IOException | InterruptedException e) {
+            System.err.println("forward to leader failed: " + e);
+            send(ex, 503, Map.of("error", "leader unreachable"));
         }
     }
 
