@@ -57,10 +57,11 @@ public class Server {
         System.out.println("Role: " + role + (role.equals("leader") ? ", peers: " + peers : ", leader: " + leader));
     }
 
-    private static void replicate(HttpExchange ex, String method, String path, Object body) {
-        if (!role.equals("leader") || ex.getRequestHeaders().containsKey("X-Replica")) {
-            return;
+    private static boolean replicate(HttpExchange ex, String method, String path, Object body) {
+        if (!role.equals("leader") || ex.getRequestHeaders().containsKey("X-Replica") || peers.isEmpty()) {
+            return true;
         }
+        int acks = 0;
         for (String peer : peers) {
             try {
                 HttpRequest.BodyPublisher payload = body == null
@@ -73,7 +74,9 @@ public class Server {
                         .method(method, payload)
                         .build();
                 HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() >= 300) {
+                if (response.statusCode() < 300) {
+                    acks++;
+                } else {
                     System.err.println("replication " + method + " " + path + " -> " + peer
                             + " : HTTP " + response.statusCode() + " " + response.body());
                 }
@@ -81,6 +84,7 @@ public class Server {
                 System.err.println("replication " + method + " " + path + " -> " + peer + " failed: " + e);
             }
         }
+        return acks >= 1;
     }
 
     private static List<String> parsePeers(String raw) {
@@ -112,8 +116,8 @@ public class Server {
             send(ex, 200, Map.of("status", "ok", "role", role));
         } else if (method.equals("POST") && p.length == 1 && p[0].equals("documents")) {
             Map<String, Object> created = store.create(body(ex));
-            replicate(ex, "POST", "/documents", created);
-            send(ex, 201, created);
+            if (replicate(ex, "POST", "/documents", created)) send(ex, 201, created);
+            else notReplicated(ex);
         } else if (p.length == 2 && p[0].equals("documents")) {
             String id = p[1];
             switch (method) {
@@ -125,14 +129,14 @@ public class Server {
                 case "PUT" -> {
                     Map<String, Object> doc = body(ex);
                     if (store.update(id, doc)) {
-                        replicate(ex, "PUT", "/documents/" + id, doc);
-                        send(ex, 200, Map.of("updated", id));
+                        if (replicate(ex, "PUT", "/documents/" + id, doc)) send(ex, 200, Map.of("updated", id));
+                        else notReplicated(ex);
                     } else notFound(ex);
                 }
                 case "DELETE" -> {
                     if (store.delete(id)) {
-                        replicate(ex, "DELETE", "/documents/" + id, null);
-                        send(ex, 200, Map.of("deleted", id));
+                        if (replicate(ex, "DELETE", "/documents/" + id, null)) send(ex, 200, Map.of("deleted", id));
+                        else notReplicated(ex);
                     } else notFound(ex);
                 }
                 default -> notFound(ex);
@@ -170,6 +174,10 @@ public class Server {
             }
         }
         return result;
+    }
+
+    private static void notReplicated(HttpExchange ex) throws IOException {
+        send(ex, 503, Map.of("error", "write not replicated"));
     }
 
     private static void notFound(HttpExchange ex) throws IOException {
