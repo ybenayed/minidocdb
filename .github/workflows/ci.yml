@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # 1. Tests unitaires (étapes 1 a 3)
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Lancer les tests
+        run: mvn -B clean test
+
+      - name: Verifier que le jar se construit
+        run: mvn -B -DskipTests package
+
+  # 2. Image Docker (etape 4) : build + conteneur seul + persistance
+  docker:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@v4
+
+      - name: Construire l'image Docker
+        run: docker build -t minidocdb:${{ github.sha }} .
+
+      - name: Demarrer le conteneur
+        run: docker run -d --name mdb -p 8080:8080 -v mdb-data:/data minidocdb:${{ github.sha }}
+
+      - name: Attendre que le serveur reponde
+        run: |
+          for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done
+          curl -sf localhost:8080/health
+
+      - name: Tester l'API REST
+        run: |
+          curl -sf -X POST localhost:8080/documents -d '{"_id":"1","owner":"alice","score":10}'
+          curl -sf localhost:8080/documents/1
+          curl -sf -X PUT localhost:8080/documents/1 -d '{"owner":"alice","score":15}'
+          curl -sf localhost:8080/documents/1 | grep -q '"score":15'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/documents -d '{"_id":"1"}')" = "409"
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/documents/inconnu)" = "404"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/documents -d 'pas du json')" = "400"
+          curl -sf -X POST localhost:8080/indexes/owner
+          curl -sf 'localhost:8080/find?field=owner&value=alice' | grep -q '"_id":"1"'
+
+      - name: Tester la persistance (le volume survit au conteneur)
+        run: |
+          docker rm -f mdb
+          docker run -d --name mdb -p 8080:8080 -v mdb-data:/data minidocdb:${{ github.sha }}
+          for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done
+          curl -sf localhost:8080/documents/1 | grep -q '"score":15'
+
+      - name: Logs du conteneur (en cas d'echec)
+        if: failure()
+        run: docker logs mdb
+
+      - name: Nettoyage
+        if: always()
+        run: docker rm -f mdb || true
+
+  # 3. Cluster complet (etape 5) : 2 shards x (leader + follower)
+  cluster:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@v4
+
+      - name: Demarrer le cluster
+        run: docker compose up -d --build
+
+      - name: Attendre que les 4 instances repondent
+        run: |
+          for port in 8080 8081 8082 8083; do
+            for i in $(seq 1 60); do curl -sf localhost:$port/health >/dev/null && break; sleep 1; done
+            curl -sf localhost:$port/health
+            echo
+          done
+
+      - name: Ecrire 10 documents, tous envoyes a un follower
+        run: |
+          for i in $(seq 1 10); do
+            curl -sf -X POST localhost:8081/documents -d "{\"_id\":\"$i\",\"owner\":\"user$((i%3))\"}" >/dev/null
+          done
+
+      - name: Verifier le sharding et la replication (5 documents par instance)
+        run: |
+          for s in db-0 db-1 db-2 db-3; do
+            n=$(docker compose exec -T $s sh -c 'cat /data/part-*.jsonl | wc -l' | tr -d ' \r')
+            echo "$s: $n"
+            test "$n" -eq 5
+          done
+
+      - name: Verifier que leader et follower ont le meme contenu
+        run: |
+          diff <(docker compose exec -T db-0 sh -c 'cat /data/part-*.jsonl') \
+               <(docker compose exec -T db-1 sh -c 'cat /data/part-*.jsonl')
+          diff <(docker compose exec -T db-2 sh -c 'cat /data/part-*.jsonl') \
+               <(docker compose exec -T db-3 sh -c 'cat /data/part-*.jsonl')
+
+      - name: Verifier le routage (lecture sur une instance de l'autre shard)
+        run: |
+          for i in $(seq 1 10); do
+            for port in 8080 8081 8082 8083; do
+              curl -sf localhost:$port/documents/$i >/dev/null
+            done
+          done
+
+      - name: Verifier index et find sur tous les shards
+        run: |
+          curl -sf -X POST localhost:8080/indexes/owner >/dev/null
+          n=$(curl -sf 'localhost:8083/find?field=owner&value=user1' | grep -o '"_id"' | wc -l)
+          echo "find user1: $n"
+          test "$n" -eq 4
+
+      - name: Verifier qu'une mise a jour est repliquee
+        run: |
+          curl -sf -X PUT localhost:8083/documents/1 -d '{"owner":"alice","score":15}' >/dev/null
+          curl -sf localhost:8081/documents/1 | grep -q '"score":15'
+
+      - name: Panne d'un follower, puis rattrapage
+        run: |
+          docker compose stop db-1
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/documents -d '{"_id":"11","owner":"bob"}')
+          echo "ecriture pendant la panne: HTTP $code"
+          test "$code" = "503"
+          docker compose start db-1
+          for i in $(seq 1 60); do curl -sf localhost:8081/health >/dev/null && break; sleep 1; done
+          curl -sf localhost:8081/documents/11 | grep -q '"owner":"bob"'
+
+      - name: Logs du cluster (en cas d'echec)
+        if: failure()
+        run: docker compose logs
+
+      - name: Nettoyage
+        if: always()
+        run: docker compose down -v
