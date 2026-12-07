@@ -26,7 +26,7 @@ metadata:
   name: minidocdb
 spec:
   serviceName: minidocdb
-  replicas: 3
+  replicas: 4
   selector:
     matchLabels:
       app: minidocdb
@@ -51,10 +51,13 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              if [ "${HOSTNAME##*-}" = "0" ]; then
-                export ROLE=leader PEERS=http://minidocdb-1.minidocdb:8080,http://minidocdb-2.minidocdb:8080
+              n=${HOSTNAME##*-}
+              export SHARD=$((n / 2))
+              export SHARDS=http://minidocdb-0.minidocdb:8080,http://minidocdb-2.minidocdb:8080
+              if [ $((n % 2)) = 0 ]; then
+                export ROLE=leader PEERS=http://minidocdb-$((n + 1)).minidocdb:8080
               else
-                export ROLE=follower LEADER=http://minidocdb-0.minidocdb:8080
+                export ROLE=follower LEADER=http://minidocdb-$((n - 1)).minidocdb:8080
               fi
               exec java -cp /app.jar com.minidocdb.server.Server
           ports:

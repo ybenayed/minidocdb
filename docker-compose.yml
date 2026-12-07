@@ -2,12 +2,16 @@ x-db: &db
   build: .
   image: minidocdb
 
+x-shards: &shards http://db-0:8080,http://db-2:8080
+
 services:
   db-0:
     <<: *db
     environment:
       ROLE: leader
-      PEERS: http://db-1:8080,http://db-2:8080
+      PEERS: http://db-1:8080
+      SHARD: 0
+      SHARDS: *shards
     ports: ["8080:8080"]
     volumes: ["data0:/data"]
 
@@ -16,18 +20,33 @@ services:
     environment:
       ROLE: follower
       LEADER: http://db-0:8080
+      SHARD: 0
+      SHARDS: *shards
     ports: ["8081:8080"]
     volumes: ["data1:/data"]
 
   db-2:
     <<: *db
     environment:
-      ROLE: follower
-      LEADER: http://db-0:8080
+      ROLE: leader
+      PEERS: http://db-3:8080
+      SHARD: 1
+      SHARDS: *shards
     ports: ["8082:8080"]
     volumes: ["data2:/data"]
+
+  db-3:
+    <<: *db
+    environment:
+      ROLE: follower
+      LEADER: http://db-2:8080
+      SHARD: 1
+      SHARDS: *shards
+    ports: ["8083:8080"]
+    volumes: ["data3:/data"]
 
 volumes:
   data0:
   data1:
   data2:
+  data3:
